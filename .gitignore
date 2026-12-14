@@ -1,0 +1,10 @@
+build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+.DS_Store
+# compiled helper and promo outputs
+scripts/promo/democtl
+*.mov
+*.mp4
+*.wav

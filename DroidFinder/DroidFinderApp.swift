@@ -96,6 +96,10 @@ struct ViewMenuItems: View {
             SortMenuContent(model: model, withShortcuts: true)
         }
         .disabled(model.status != .connected)
+        Button("Use as Default View") { model.useFolderViewAsDefault() }
+            .disabled(model.status != .connected || model.isRecursiveSearch)
+        Button("Reset to Default View") { model.resetFolderView() }
+            .disabled(model.status != .connected || model.isRecursiveSearch || !model.hasOwnFolderView)
         Divider()
     }
 }
@@ -140,11 +144,17 @@ struct SettingsView: View {
                 Toggle("Open DroidFinder automatically", isOn: Binding(get: { app.autoOpen }, set: { app.setAutoOpen($0) }))
                 Text("DroidFinder starts at login without a window and opens when you plug in an Android phone. Closing the window keeps it running in the background; choose DroidFinder › Quit to stop it.")
                     .font(.caption).foregroundStyle(.secondary)
-                if app.autoOpen, app.agentStatus == .requiresApproval {
+                if app.autoOpen, app.loginItemStatus != .enabled {
                     HStack {
-                        Label("macOS needs your approval in Login Items.", systemImage: "exclamationmark.triangle")
+                        Label(app.loginItemStatus == .requiresApproval
+                              ? "Starting at login is turned off in System Settings."
+                              : "DroidFinder isn’t set to start at login.", systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.orange)
-                        Button("Open Login Items…") { app.openLoginItemsSettings() }
+                        if app.loginItemStatus == .requiresApproval {
+                            Button("Open Login Items…") { app.openLoginItemsSettings() }
+                        } else {
+                            Button("Start at Login") { app.setAutoOpen(true) }
+                        }
                     }
                 }
             }
@@ -157,6 +167,9 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .frame(width: 480)
-        .onAppear { app.refreshAgentStatus() }
+        .onAppear { app.refreshLoginItemStatus() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            app.refreshLoginItemStatus()   // back from System Settings
+        }
     }
 }

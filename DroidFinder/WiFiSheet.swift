@@ -12,6 +12,7 @@ struct WiFiSheet: View {
     @State private var pairCode = ""
     @State private var connectAddress = ""
     @State private var address = ""
+    @State private var restarting = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -57,6 +58,25 @@ struct WiFiSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            if wifi.offerRestart, model.adbPath != nil {
+                HStack(spacing: 10) {
+                    Button("Restart adb") {
+                        Task {
+                            restarting = true
+                            await wifi.restartADB()
+                            restarting = false
+                            wifi.message = nil
+                            wifi.offerRestart = false
+                            if tab == .qr { wifi.startQRPairing() }
+                        }
+                    }
+                    .disabled(restarting || wifi.busy)
+                    Text("Often helps after changing networks. Other apps using adb, such as Android Studio, will reconnect.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
             Divider()
             savedList
             HStack {
@@ -72,6 +92,7 @@ struct WiFiSheet: View {
         .frame(width: 520)
         .onAppear {
             wifi.message = nil
+            wifi.offerRestart = false
             if !wifi.canSwitch(model.backend) { tab = model.connectionKind == nil ? .qr : .address }
         }
         .onChange(of: tab) { _, t in
@@ -114,11 +135,15 @@ struct WiFiSheet: View {
             .frame(width: 180, height: 180)
             VStack(alignment: .leading, spacing: 8) {
                 Text("Android 11 or later, no cable needed:").font(.callout.weight(.semibold))
-                Text("1. On the phone open Settings › System › Developer options › Wireless debugging and turn it on.\n2. Tap “Pair device with QR code”.\n3. Scan this code.")
+                Text("1. On the phone open Settings › System › Developer options › Wireless debugging and turn it on.\n2. Tap “Pair device with QR code”.\n3. Scan this code with the scanner that opens there. The Camera app won’t work: it reports a wrong Wi-Fi password.")
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
                 Text(wifi.qrStatus).font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if let hint = wifi.qrHint {
+                    Text(hint).font(.caption).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }
@@ -162,7 +187,13 @@ struct WiFiSheet: View {
                         Image(systemName: "wifi").foregroundStyle(.secondary)
                         Text(a).monospacedDigit()
                         Spacer()
-                        Button("Connect") { Task { await wifi.connect(a) } }.controlSize(.small)
+                        if wifi.isConnected(a) {
+                            Label("Connected", systemImage: "checkmark.circle.fill")
+                                .font(.caption).foregroundStyle(.green)
+                        } else {
+                            Button("Connect") { Task { await wifi.connect(a) } }.controlSize(.small)
+                                .disabled(wifi.busy)
+                        }
                         Button { wifi.forget(a) } label: { Image(systemName: "xmark.circle.fill") }
                             .buttonStyle(.borderless).foregroundStyle(.secondary).help("Forget")
                     }

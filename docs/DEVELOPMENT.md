@@ -48,8 +48,10 @@ Building needs Homebrew's libmtp and libusb (`brew install libmtp`); they are li
 - `FileTableView.swift` – NSTableView list; `FileGridView.swift` – NSCollectionView icon view
 - `FileActions.swift` – drag & drop, context menu, keys and cut/paste shared by both views
 - `Thumbnails.swift` – thumbnail loader + memory/disk cache; `QuickLook.swift` – Quick Look panel
-- `WiFiManager.swift`, `WiFiSheet.swift` – ADB over Wi-Fi (tcpip, QR/code pairing, saved addresses)
-- `AppController.swift` – app delegate: background mode, USB watcher, login agent (`Support/com.vidyatek.DroidFinder.agent.plist`, copied into Contents/Library/LaunchAgents by a build phase)
+- `WiFiManager.swift`, `WiFiSheet.swift` – ADB over Wi-Fi (tcpip, QR/code pairing, saved addresses, restarting a stuck adb)
+- `FolderViews.swift` – view mode and sorting remembered per phone and folder (in the app's preferences), plus the defaults
+- `PhoneFinder.swift` – finds Wireless debugging phones through macOS Bonjour, because a long-running adb server can stop seeing them
+- `AppController.swift` – app delegate: background mode, USB watcher, login item (`SMAppService.mainApp`; a login launch is recognised by its Apple event and stays windowless). `Support/com.vidyatek.DroidFinder.agent.plist` is the launch agent of version 1.0, still copied into Contents/Library/LaunchAgents by a build phase only so that updated apps can unregister it
 - `ContentView.swift`, `TransfersPanel.swift`, `DroidFinderApp.swift` – UI
 
 ## App icon

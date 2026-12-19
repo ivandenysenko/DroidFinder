@@ -46,8 +46,12 @@ final class BrowserModel: ObservableObject {
     @Published var sortKey: SortKey = .name
     @Published var sortAscending = true
     @Published var viewMode: ViewMode {
-        didSet { UserDefaults.standard.set(viewMode.rawValue, forKey: "viewMode") }
+        didSet {
+            guard viewMode != oldValue, !applyingFolderView else { return }
+            rememberFolderView { $0.view = viewMode.rawValue }
+        }
     }
+    private var applyingFolderView = false
 
     // Sidebar (shared by all windows)
     @Published var favorites: [String] {
@@ -62,7 +66,9 @@ final class BrowserModel: ObservableObject {
     // Search
     @Published var searchText = "" { didSet { if searchText != oldValue { searchChanged() } } }
     @Published var searchScope: SearchScope = .folder { didSet { if searchScope != oldValue { searchChanged() } } }
-    @Published private(set) var searchResults: [RemoteFile]?
+    @Published private(set) var searchResults: [RemoteFile]? {
+        didSet { if searchResults == nil, oldValue != nil { applyFolderView() } }
+    }
     @Published private(set) var searching = false
     @Published var searchPresented = false
     private var searchToken: CancelToken?
@@ -107,9 +113,8 @@ final class BrowserModel: ObservableObject {
         self.devices = devices
         self.transfers = transfers
         selectedDeviceID = deviceID
-        sortKey = SortKey(rawValue: UserDefaults.standard.string(forKey: "sortKey") ?? "") ?? .name
-        sortAscending = UserDefaults.standard.object(forKey: "sortAscending") as? Bool ?? true
-        viewMode = ViewMode(rawValue: UserDefaults.standard.string(forKey: "viewMode") ?? "") ?? .list
+        (sortKey, sortAscending) = FolderViews.defaultSort
+        viewMode = FolderViews.defaultView
         favorites = UserDefaults.standard.stringArray(forKey: "sidebarFolders") ?? Self.defaultFavorites
         Self.all = Self.all.filter { $0.model != nil } + [WeakModel(model: self)]
 
@@ -211,7 +216,7 @@ final class BrowserModel: ObservableObject {
             currentPath = PhonePaths.root
             selection = []; raw = []; entries = []; listError = nil
         }
-        if let d { lastDeviceID = d.id }
+        if let d { lastDeviceID = d.id; applyFolderView() }
         if b != nil { await reload() } else { raw = []; entries = []; loading = false }
     }
     private var lastDeviceID: String?
@@ -248,6 +253,7 @@ final class BrowserModel: ObservableObject {
     private func showLoading(select: String? = nil) {
         clearSearch()
         selection = []; raw = []; entries = []; listError = nil
+        applyFolderView()
         loading = true
         Task {
             await reload()
@@ -321,13 +327,49 @@ final class BrowserModel: ObservableObject {
             : (currentPath as NSString).lastPathComponent
     }
 
+    // MARK: View settings of the folder
+
+    /// Shows the current folder the way it was left, or with the defaults.
+    private func applyFolderView() {
+        let saved = lastDeviceID.flatMap { FolderViews.get($0, currentPath) }
+        let sort = saved?.sort.flatMap { s in SortKey(rawValue: s.key).map { (key: $0, ascending: s.ascending) } }
+            ?? FolderViews.defaultSort
+        let view = saved?.view.flatMap(ViewMode.init) ?? FolderViews.defaultView
+        applyingFolderView = true
+        if viewMode != view { viewMode = view }
+        applyingFolderView = false
+        if sortKey != sort.key { sortKey = sort.key }
+        if sortAscending != sort.ascending { sortAscending = sort.ascending }
+    }
+
+    /// Results of a search in subfolders aren't a folder: changes there last until the search ends.
+    private func rememberFolderView(_ change: (inout FolderView) -> Void) {
+        guard let id = lastDeviceID, !isRecursiveSearch else { return }
+        FolderViews.update(id, currentPath, change)
+    }
+
+    var hasOwnFolderView: Bool { lastDeviceID.flatMap { FolderViews.get($0, currentPath) } != nil }
+
+    /// Folders without their own settings will look like this one.
+    func useFolderViewAsDefault() {
+        FolderViews.defaultView = viewMode
+        FolderViews.defaultSort = (sortKey, sortAscending)
+        resetFolderView()
+    }
+
+    func resetFolderView() {
+        if let id = lastDeviceID { FolderViews.remove(id, currentPath) }
+        objectWillChange.send()
+        applyFolderView()
+        applySort()
+    }
+
     // MARK: Sorting
 
     func setSort(_ key: SortKey, ascending: Bool) {
         guard key != sortKey || ascending != sortAscending else { return }
         sortKey = key; sortAscending = ascending
-        UserDefaults.standard.set(key.rawValue, forKey: "sortKey")
-        UserDefaults.standard.set(ascending, forKey: "sortAscending")
+        rememberFolderView { $0.sort = .init(key: key.rawValue, ascending: ascending) }
         applySort()
     }
 

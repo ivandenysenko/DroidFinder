@@ -385,7 +385,7 @@ struct ContentView: View {
         VStack(spacing: 12) {
             Image(systemName: icon).font(.system(size: 44)).foregroundStyle(.secondary)
             Text(title).font(.title2.weight(.semibold))
-            Text(text).multilineTextAlignment(.center).foregroundStyle(.secondary)
+            Text(text).multilineTextAlignment(.leading).foregroundStyle(.secondary)
                 .frame(maxWidth: 420)
                 .textSelection(.enabled)
         }

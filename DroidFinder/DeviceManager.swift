@@ -46,6 +46,8 @@ final class DeviceManager: ObservableObject {
     var onDeviceAppeared: ((String) -> Void)?
     /// Serials of ADB devices connected over the network (for the Wi-Fi sheet).
     private(set) var adbNetworkSerials: Set<String> = []
+    /// The ones that are ready to use: adb serial -> phone id and name.
+    private(set) var adbNetworkReady: [String: (id: String, name: String)] = [:]
 
     private var timer: Timer?
     private var polling = false
@@ -113,6 +115,7 @@ final class DeviceManager: ObservableObject {
         // ADB (USB first, then Wi-Fi; same phone on both shows once).
         var liveADB: Set<String> = []
         var network: Set<String> = []
+        var networkReady: [String: (id: String, name: String)] = [:]
         if preference != .mtpOnly, let adbPath {
             let list = parseDevices(await ADB.exec(adbPath, ["devices", "-l"], timeout: 10).outString)
             for d in list {
@@ -131,6 +134,7 @@ final class DeviceManager: ObservableObject {
                         networkSerialNo[d.serial] = sn.isEmpty ? d.serial : sn
                     }
                     id = networkSerialNo[d.serial] ?? d.serial
+                    networkReady[d.serial] = (id, d.displayName)
                 }
                 if result.contains(where: { $0.id == id }) { continue }   // USB copy already listed
                 switch d.state {
@@ -147,6 +151,7 @@ final class DeviceManager: ObservableObject {
             }
         }
         adbNetworkSerials = network
+        adbNetworkReady = networkReady
         for (serial, b) in adbBackends where !liveADB.contains(serial) || result.first(where: { $0.backend === b }) == nil {
             b.close()
             adbBackends[serial] = nil

@@ -3,17 +3,16 @@ import IOKit
 import IOKit.usb
 import ServiceManagement
 
-/// App lifecycle: background mode, auto-opening the window when a phone is plugged in, and the login agent.
+/// App lifecycle: background mode, auto-opening the window when a phone is plugged in, and the login item.
 @MainActor
 final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     static private(set) var shared: AppController!
 
-    static let agentPlist = "com.vidyatek.DroidFinder.agent.plist"
-    /// Started by the login agent: run without a window until a phone shows up.
-    let launchedInBackground = CommandLine.arguments.contains("--background")
+    /// Started by macOS at login (or with `--background`): run without a window until a phone shows up.
+    private(set) var launchedInBackground = CommandLine.arguments.contains("--background")
 
     @Published private(set) var autoOpen: Bool
-    @Published private(set) var agentStatus: SMAppService.Status = .notRegistered
+    @Published private(set) var loginItemStatus: SMAppService.Status = .notRegistered
 
     let devices = DeviceManager.shared
     /// Browser windows (weak).
@@ -30,26 +29,25 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         AppController.shared = self
     }
 
-    private var agent: SMAppService { SMAppService.agent(plistName: Self.agentPlist) }
+    private var loginItem: SMAppService { .mainApp }
+    /// Version 1.0 started at login through this launch agent. macOS refuses to run it because the app has
+    /// no Apple certificate. The plist stays in the bundle only so that updated apps can unregister it.
+    private var oldAgent: SMAppService { .agent(plistName: "com.vidyatek.DroidFinder.agent.plist") }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         if launchedInBackground {
-            // The agent can start us while the user already has DroidFinder open: let that one handle it.
+            // Started a second time while the user already has DroidFinder open: let that one handle it.
             let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
                 .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
             if !others.isEmpty { exit(0) }
-            NSApp.setActivationPolicy(.accessory)
         }
+        goToBackgroundIfLoginLaunch()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if autoOpen && !launchedInBackground && Bundle.main.bundlePath.hasPrefix("/Applications/") {
-            // launchd pins the agent to this build's code signature (ad-hoc signing changes it on
-            // every build): re-register so an updated app can still start at login.
-            try? agent.unregister()
-            try? agent.register()
-        }
-        agentStatus = agent.status
+        goToBackgroundIfLoginLaunch()
+        replaceOldAgent()
+        loginItemStatus = loginItem.status
         devices.onDeviceAppeared = { [weak self] id in self?.deviceAppeared(id) }
         devices.start()
         usb.onChange = { [weak self] in self?.usbChanged() }
@@ -59,8 +57,28 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !autoOpen }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showWindow()
-        return true
+        hideInitialWindow = false
+        if windows.allObjects.isEmpty {
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            showWindow()
+        }
+        return true   // without a window, SwiftUI opens one
+    }
+
+    /// macOS marks the launch event of a login item; then stay hidden until a phone is connected.
+    private func goToBackgroundIfLoginLaunch() {
+        if let event = NSAppleEventManager.shared().currentAppleEvent,
+           event.eventID == AEEventID(kAEOpenApplication),
+           event.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem) {
+            launchedInBackground = true
+        }
+        guard launchedInBackground, NSApp.activationPolicy() != .accessory else { return }
+        NSApp.setActivationPolicy(.accessory)
+        // The first window may exist already; otherwise attach(window:) hides it.
+        hideInitialWindow = windows.allObjects.isEmpty
+        windows.allObjects.forEach { $0.orderOut(nil) }
     }
 
     // MARK: Window
@@ -87,11 +105,16 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
     var windowVisible: Bool { windows.allObjects.contains { $0.isVisible } }
 
     func showWindow(for deviceID: String? = nil) {
+        hideInitialWindow = false
         NSApp.setActivationPolicy(.regular)
         if let w = windows.allObjects.first {
             w.makeKeyAndOrderFront(nil)
+        } else if let openWindow {
+            openWindow(deviceID)
         } else {
-            openWindow?(deviceID)
+            // Started at login: SwiftUI has made no window yet, so nothing can open one from code.
+            // Opening ourselves again sends the same “reopen” event as a click in the Dock.
+            NSWorkspace.shared.open(Bundle.main.bundleURL)
         }
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -111,14 +134,14 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
-    // MARK: Login agent
+    // MARK: Login item
 
     func setAutoOpen(_ on: Bool) {
         do {
             if on {
-                if agent.status != .enabled { try agent.register() }
+                if loginItem.status == .notRegistered || loginItem.status == .notFound { try loginItem.register() }
             } else {
-                try? agent.unregister()
+                try? loginItem.unregister()
             }
             autoOpen = on
             UserDefaults.standard.set(on, forKey: "autoOpenOnConnect")
@@ -128,10 +151,20 @@ final class AppController: NSObject, NSApplicationDelegate, ObservableObject {
             alert.informativeText = error.localizedDescription
             alert.runModal()
         }
-        agentStatus = agent.status
+        loginItemStatus = loginItem.status
     }
 
-    func refreshAgentStatus() { agentStatus = agent.status }
+    /// Moves people who turned automatic opening on in version 1.0 to the login item. Runs once, so it
+    /// never brings back a login item the user removed in System Settings.
+    private func replaceOldAgent() {
+        let key = "loginItemMigrated"
+        guard !UserDefaults.standard.bool(forKey: key), Bundle.main.bundlePath.hasPrefix("/Applications/") else { return }
+        try? oldAgent.unregister()
+        if autoOpen { try? loginItem.register() }
+        UserDefaults.standard.set(true, forKey: key)
+    }
+
+    func refreshLoginItemStatus() { loginItemStatus = loginItem.status }
 
     func openLoginItemsSettings() { SMAppService.openSystemSettingsLoginItems() }
 }

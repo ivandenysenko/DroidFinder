@@ -33,7 +33,7 @@ A small native macOS app written in Swift and SwiftUI.</p>
 
 ## Install
 
-1. Download `DroidFinder-1.0.1.dmg` from [Releases](../../releases/latest), open it and drag DroidFinder into Applications.
+1. Download `DroidFinder-1.0.2.dmg` from [Releases](../../releases/latest), open it and drag DroidFinder into Applications.
 2. The app is not signed with an Apple Developer ID yet, so macOS blocks it the first time.
    Open it once, then go to **System Settings › Privacy & Security**, scroll down and click **Open Anyway**.
    (Or in Terminal: `xattr -dr com.apple.quarantine /Applications/DroidFinder.app`.)

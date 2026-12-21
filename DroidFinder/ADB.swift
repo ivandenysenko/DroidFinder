@@ -139,13 +139,37 @@ final class ADBBackend: PhoneBackend {
     }
 
     /// Runs a shell command on the device, passed as one argument so the remote shell gets it verbatim.
-    func shell(_ cmd: String) async -> ProcResult {
-        await adb(["shell", cmd])
+    func shell(_ cmd: String, cancel: CancelToken? = nil) async -> ProcResult {
+        var r = await ADB.exec(adbPath, ["-s", serial, "shell", cmd], cancel: cancel)
+        // Before Android 7 the output goes through a terminal, which ends lines with CR LF.
+        if r.out.contains(0x0D) {
+            r.out = Data(r.outString.replacingOccurrences(of: "\r\n", with: "\n").utf8)
+        }
+        return r
+    }
+
+    /// Like `shell`, but with the command's own exit status: before Android 7 adb always reports success.
+    private func checkedShell(_ cmd: String) async -> ProcResult {
+        let marker = "DROIDFINDER_STATUS="
+        var r = await shell("\(cmd); echo \"\(marker)$?\"")
+        let text = r.outString
+        guard let m = text.range(of: marker, options: .backwards),
+              let status = Int32(text[m.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            if r.ok { r.status = -1 }   // the connection was lost halfway
+            return r
+        }
+        r.status = status
+        r.out = Data(text[..<m.lowerBound].utf8)
+        return r
+    }
+
+    /// Prints “size|mtime|type|name” for each argument. Android 6 has no `stat -L` (follow links).
+    private func statCommand(_ args: String) -> String {
+        "L=-L; stat -L -c %s /system >/dev/null 2>&1 || L=; stat $L -c '%s|%Y|%F|%n' -- \(args) 2>/dev/null; true"
     }
 
     func list(_ dir: String) async throws -> [RemoteFile] {
-        let cmd = "cd \(shq(dir)) 2>/dev/null || { echo 'ERR_NOT_ACCESSIBLE'; exit 3; }; " +
-            "stat -L -c '%s|%Y|%F|%n' -- .* * 2>/dev/null; true"
+        let cmd = "cd \(shq(dir)) 2>/dev/null || { echo 'ERR_NOT_ACCESSIBLE'; exit 3; }; " + statCommand(".* *")
         let r = await shell(cmd)
         let text = r.outString
         if text.hasPrefix("ERR_NOT_ACCESSIBLE") {
@@ -158,13 +182,21 @@ final class ADBBackend: PhoneBackend {
         for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
             let parts = line.split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false)
             guard parts.count == 4 else { continue }
-            let name = String(parts[3]).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+            let name = String(parts[3])
             if name == "." || name == ".." || name == "*" || name == ".*" || name.isEmpty { continue }
             let isDir = parts[2] == "directory"
             files.append(RemoteFile(path: (dir as NSString).appendingPathComponent(name),
                                     name: name, isDirectory: isDir,
                                     size: isDir ? 0 : (Int64(parts[0]) ?? 0),
                                     modified: Date(timeIntervalSince1970: TimeInterval(parts[1]) ?? 0)))
+        }
+        if files.isEmpty {
+            // Never show a folder as empty just because its contents could not be read.
+            let names = await shell("ls -a \(shq(dir)) 2>/dev/null").outString.split(separator: "\n")
+            if names.contains(where: { $0 != "." && $0 != ".." }) {
+                throw PhoneError.failed("This folder has items, but their details could not be read. " +
+                                        "The Android version may be too old for adb browsing (Android 6 or later is needed).")
+            }
         }
         return files
     }
@@ -202,8 +234,7 @@ final class ADBBackend: PhoneBackend {
     private func statBatch(_ paths: [String], _ cancel: CancelToken,
                            _ onResults: @escaping ([RemoteFile]) -> Void) async throws {
         if cancel.isCancelled { throw CocoaError(.userCancelled) }
-        let cmd = "stat -L -c '%s|%Y|%F|%n' -- " + paths.map(shq).joined(separator: " ") + " 2>/dev/null; true"
-        let r = await ADB.exec(adbPath, ["-s", serial, "shell", cmd], cancel: cancel)
+        let r = await shell(statCommand(paths.map(shq).joined(separator: " ")), cancel: cancel)
         if cancel.isCancelled { throw CocoaError(.userCancelled) }
         var files: [RemoteFile] = []
         for line in r.outString.split(separator: "\n") {
@@ -278,26 +309,28 @@ final class ADBBackend: PhoneBackend {
 
     func totalSize(_ path: String) async -> Int64 {
         let p = shq(path)
-        let r = await shell("if [ -d \(p) ]; then find \(p) -type f -exec stat -c %s {} + 2>/dev/null | awk '{s+=$1} END {print s+0}'; " +
-                            "else stat -c %s \(p) 2>/dev/null || echo 0; fi")
-        return Int64(r.outString.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        // Android 6 has no awk and its `find … {} +` runs nothing: there the sizes are added up here.
+        let r = await shell("if [ ! -d \(p) ]; then stat -c %s \(p) 2>/dev/null || echo 0; " +
+                            "elif echo | awk 1 >/dev/null 2>&1; then find \(p) -type f -exec stat -c %s {} + 2>/dev/null | awk '{s+=$1} END {printf \"%.0f\\n\", s}'; " +
+                            "else find \(p) -type f -print0 2>/dev/null | xargs -0 stat -c %s 2>/dev/null; fi")
+        return r.outString.split(separator: "\n").reduce(0) { $0 + (Int64($1) ?? 0) }
     }
 
     func mkdir(_ path: String) async throws {
-        let r = await shell("mkdir \(shq(path))")
+        let r = await checkedShell("mkdir \(shq(path))")
         if !r.ok { throw PhoneError.failed(cleanErr(r, "Could not create folder")) }
         invalidateSearchCache()
     }
 
     func move(_ from: String, to: String) async throws {
         if await exists(to) { throw PhoneError.failed("An item named “\((to as NSString).lastPathComponent)” already exists.") }
-        let r = await shell("mv -n \(shq(from)) \(shq(to))")
+        let r = await checkedShell("mv -n \(shq(from)) \(shq(to))")
         if !r.ok { throw PhoneError.failed(cleanErr(r, "Could not move")) }
         invalidateSearchCache()
     }
 
     func delete(_ path: String) async throws {
-        let r = await shell("rm -rf \(shq(path))")
+        let r = await checkedShell("rm -rf \(shq(path))")
         if !r.ok { throw PhoneError.failed(cleanErr(r, "Could not delete")) }
         invalidateSearchCache()
     }
@@ -319,8 +352,14 @@ final class ADBBackend: PhoneBackend {
         // df -k columns: Filesystem 1K-blocks Used Available Use% Mounted-on
         let r = await shell("df -k \(shq(PhonePaths.root)) | tail -1")
         let f = r.outString.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\n" })
-        guard f.count >= 4, let total = Int64(f[1]), let avail = Int64(f[3]) else { return nil }
-        return StorageInfo(total: total * 1024, free: avail * 1024)
+        if f.count >= 4, let total = Int64(f[1]), let avail = Int64(f[3]) {
+            return StorageInfo(total: total * 1024, free: avail * 1024)
+        }
+        // Android 6: `df` has no -k and prints rounded sizes.
+        let n = await shell("stat -f -c '%b %a %S' \(shq(PhonePaths.root))").outString
+            .split(whereSeparator: { $0 == " " || $0 == "\n" }).compactMap { Int64($0) }
+        guard n.count == 3 else { return nil }
+        return StorageInfo(total: n[0] * n[2], free: n[1] * n[2])
     }
 
     /// Asks Android's media scanner to index a new file so it shows in Photos etc.
